@@ -5,7 +5,7 @@ import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { tar } from './helpers/documentation.mjs';
 import {
   acquireLease, classifyEntry, compareVersions, indexCabal, indexCabalRevision, indexReady, indexVersions, parseIndexEntries, preferredRanges,
-  readIndexLength, releaseLease, syncIndexChunk, syncStatuses, markSynced, versionRange,
+  readIndexLength, releaseLease, syncIndexChunk, syncStatuses, markSynced, versionListJson, versionRange,
 } from '../src/hackage-index.js';
 
 const decode = bytes => new TextDecoder().decode(bytes);
@@ -50,6 +50,13 @@ test('The index reader reads complete tar entries and long paths.', () => {
   assert.equal(parseIndexEntries(long).entries[0].path, `long-name/1.0/${'x'.repeat(10)}`);
   const corrupt = tar([['foo/1.0/foo.cabal', 'a']]); corrupt[0] ^= 1;
   assert.throws(() => parseIndexEntries(corrupt), /checksum/);
+});
+
+test('Version lists have the same bytes as on Hackage.', () => {
+  // Hackage sorts the versions as strings. An integer version such as "5" is not first.
+  assert.equal(versionListJson({ '0.9': 'normal', 5: 'normal', '0.10': 'deprecated', '3.2': 'unpreferred', '3.10': 'normal' }),
+    '{"0.10":"deprecated","0.9":"normal","3.10":"normal","3.2":"unpreferred","5":"normal"}');
+  assert.equal(versionListJson({}), '{}');
 });
 
 test('Index paths and preferred version ranges have the Hackage meaning.', () => {

@@ -4,7 +4,7 @@ import { HttpError, json, limitedBytes } from './http.js';
 import { parseCabal } from './parser.js';
 import { contentDigest, importDocuments, documentMetadata } from './documents.js';
 import { loadStats } from './stats.js';
-import { indexCabal, indexCabalRevision, indexVersions } from './hackage-index.js';
+import { indexCabal, indexCabalRevision, indexVersions, versionListJson } from './hackage-index.js';
 import { TAB_NAMES, cataloguePage, packagePage, statsPage, missingPackagePage, errorPage, sitemap, robots } from './pages.js';
 
 const MAX_CABAL = 1024 * 1024;
@@ -256,7 +256,7 @@ async function proxyHackage(request, url, env) {
     const name = versions[1];
     if (!name.split('-').every(part => /[A-Za-z]/.test(part))) throw new HttpError(404, 'This file is not available.');
     const listed = await indexVersions(env, name);
-    if (Object.keys(listed).length) return indexFile(request, JSON.stringify(listed), 'application/json', 'public, max-age=600');
+    if (Object.keys(listed).length) return indexFile(request, versionListJson(listed), 'application/json', 'public, max-age=600');
   } else if (url.pathname.endsWith('.cabal')) {
     const split = match[1].lastIndexOf('-');
     const name = match[1].slice(0, split); const version = match[1].slice(split + 1);

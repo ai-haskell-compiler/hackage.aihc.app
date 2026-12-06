@@ -244,6 +244,14 @@ export async function syncStatuses(env, { fetcher = fetch, limit = 50 } = {}) {
 // Versions in the preferred range have "normal" status.
 // For other versions, the statuses that syncStatuses saved from Hackage give "deprecated" or "unpreferred".
 // Without saved statuses, these versions get "deprecated", which is the more frequent value.
+// Return the JSON text of a version list with the same bytes as Hackage.
+// Hackage sorts the versions as strings, so "0.10" comes before "0.9".
+// JSON.stringify of an object puts integer keys such as "5" first, so this function writes the text directly.
+export function versionListJson(versions) {
+  const keys = Object.keys(versions).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  return `{${keys.map(version => `${JSON.stringify(version)}:${JSON.stringify(versions[version])}`).join(',')}}`;
+}
+
 export async function indexVersions(env, name) {
   const [versions, preferred] = await env.DB.batch([
     env.DB.prepare(`SELECT DISTINCT version FROM hackage_cabal WHERE name=?1 AND ${fresh(2)}`).bind(name, oldest()),
