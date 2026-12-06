@@ -4,7 +4,7 @@ import { HttpError, json, limitedBytes } from './http.js';
 import { parseCabal } from './parser.js';
 import { contentDigest, importDocuments, documentMetadata } from './documents.js';
 import { loadStats } from './stats.js';
-import { indexCabal, indexCabalRevision, indexReady, indexVersions } from './hackage-index.js';
+import { indexCabal, indexCabalRevision, indexVersions } from './hackage-index.js';
 import { TAB_NAMES, cataloguePage, packagePage, statsPage, missingPackagePage, errorPage, sitemap, robots } from './pages.js';
 
 const MAX_CABAL = 1024 * 1024;
@@ -57,7 +57,7 @@ async function importPackage(request, env) {
   validateVersion(version);
   const sourceUrl = `https://hackage.haskell.org/package/${name}-${version}/${name}.cabal`;
   // Use the D1 copy of the Hackage index. Hackage supplies versions that are newer than the last sync.
-  let bytes = await indexReady(env) ? await indexCabal(env, name, version) : null;
+  let bytes = await indexCabal(env, name, version);
   if (bytes && bytes.length > MAX_CABAL) throw new HttpError(413, 'The file exceeds the size limit.');
   if (!bytes) {
     const response = await fetch(sourceUrl, {
@@ -255,18 +255,18 @@ async function proxyHackage(request, url, env) {
   if (versions) {
     const name = versions[1];
     if (!name.split('-').every(part => /[A-Za-z]/.test(part))) throw new HttpError(404, 'This file is not available.');
-    const listed = await indexReady(env) ? await indexVersions(env, name) : {};
+    const listed = await indexVersions(env, name);
     if (Object.keys(listed).length) return indexFile(request, JSON.stringify(listed), 'application/json', 'public, max-age=600');
   } else if (url.pathname.endsWith('.cabal')) {
     const split = match[1].lastIndexOf('-');
     const name = match[1].slice(0, split); const version = match[1].slice(split + 1);
     const revision = match[2];
     if (revision !== undefined) {
-      const bytes = await indexReady(env) ? await indexCabalRevision(env, name, version, Number(revision)) : null;
+      const bytes = await indexCabalRevision(env, name, version, Number(revision));
       // A numbered revision does not change.
       if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=31536000, immutable');
     } else {
-      const bytes = url.pathname.endsWith(`/${name}.cabal`) && await indexReady(env) ? await indexCabal(env, name, version) : null;
+      const bytes = url.pathname.endsWith(`/${name}.cabal`) ? await indexCabal(env, name, version) : null;
       if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=3600');
     }
   }

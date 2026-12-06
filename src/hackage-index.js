@@ -194,15 +194,21 @@ function blob(value) {
 
 // A package that Hackage removed is not in the copy. Hackage returns 410 for its files.
 const PRESENT = `NOT EXISTS (SELECT 1 FROM hackage_preferred WHERE name=?1 AND statuses='${GONE}')`;
-// Return the latest revision of a Cabal file, or null if the index does not contain the version.
+// The lookups find no rows if the copy is not complete and recent. Thus each lookup needs only one D1 query.
+// The parameter number n gives the oldest synced_at value that the lookup accepts.
+const fresh = n => `EXISTS (SELECT 1 FROM hackage_index_state WHERE id=1 AND synced_at > ?${n})`;
+const oldest = () => now() - MAX_AGE;
+// Return the latest revision of a Cabal file, or null if the copy does not contain the version or is old.
 export async function indexCabal(env, name, version) {
-  const row = await env.DB.prepare(`SELECT cabal FROM hackage_cabal WHERE name=?1 AND version=?2 AND ${PRESENT} ORDER BY revision DESC LIMIT 1`).bind(name, version).first();
+  const row = await env.DB.prepare(`SELECT cabal FROM hackage_cabal WHERE name=?1 AND version=?2 AND ${PRESENT} AND ${fresh(3)}
+    ORDER BY revision DESC LIMIT 1`).bind(name, version, oldest()).first();
   return row ? blob(row.cabal) : null;
 }
 
-// Return one revision of a Cabal file, or null if the index does not contain it.
+// Return one revision of a Cabal file, or null if the copy does not contain it or is old.
 export async function indexCabalRevision(env, name, version, revision) {
-  const row = await env.DB.prepare(`SELECT cabal FROM hackage_cabal WHERE name=?1 AND version=?2 AND revision=?3 AND ${PRESENT}`).bind(name, version, revision).first();
+  const row = await env.DB.prepare(`SELECT cabal FROM hackage_cabal WHERE name=?1 AND version=?2 AND revision=?3 AND ${PRESENT} AND ${fresh(4)}`)
+    .bind(name, version, revision, oldest()).first();
   return row ? blob(row.cabal) : null;
 }
 
@@ -240,8 +246,8 @@ export async function syncStatuses(env, { fetcher = fetch, limit = 50 } = {}) {
 // Without saved statuses, these versions get "deprecated", which is the more frequent value.
 export async function indexVersions(env, name) {
   const [versions, preferred] = await env.DB.batch([
-    env.DB.prepare('SELECT DISTINCT version FROM hackage_cabal WHERE name=?').bind(name),
-    env.DB.prepare('SELECT ranges, statuses FROM hackage_preferred WHERE name=?').bind(name),
+    env.DB.prepare(`SELECT DISTINCT version FROM hackage_cabal WHERE name=?1 AND ${fresh(2)}`).bind(name, oldest()),
+    env.DB.prepare(`SELECT ranges, statuses FROM hackage_preferred WHERE name=?1 AND ${fresh(2)}`).bind(name, oldest()),
   ]);
   if (preferred.results[0]?.statuses === GONE) return {};
   const ranges = preferred.results[0]?.ranges ?? '';

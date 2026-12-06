@@ -167,6 +167,10 @@ test('The sync copies the Hackage index in chunks and reads only new entries lat
     // An old copy is not used.
     await DB.prepare('UPDATE hackage_index_state SET synced_at=1').run();
     assert.equal(await indexReady(env), false);
+    // The lookups do not use an old copy.
+    assert.equal(await indexCabal(env, 'foo', '1.0'), null);
+    assert.equal(await indexCabalRevision(env, 'foo', '1.0', 0), null);
+    assert.deepEqual(await indexVersions(env, 'foo'), {});
   } finally {
     await mf.dispose();
   }
