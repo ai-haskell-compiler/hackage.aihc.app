@@ -4,7 +4,7 @@ import { HttpError, json, limitedBytes } from './http.js';
 import { parseCabal } from './parser.js';
 import { contentDigest, importDocuments, documentMetadata } from './documents.js';
 import { loadStats } from './stats.js';
-import { indexCabal, indexCabalRevision, indexReady, indexVersions } from './hackage-index.js';
+import { indexCabal, indexCabalRevision, indexVersions, versionListJson } from './hackage-index.js';
 import { TAB_NAMES, cataloguePage, packagePage, statsPage, missingPackagePage, errorPage, sitemap, robots } from './pages.js';
 
 const MAX_CABAL = 1024 * 1024;
@@ -57,7 +57,7 @@ async function importPackage(request, env) {
   validateVersion(version);
   const sourceUrl = `https://hackage.haskell.org/package/${name}-${version}/${name}.cabal`;
   // Use the D1 copy of the Hackage index. Hackage supplies versions that are newer than the last sync.
-  let bytes = await indexReady(env) ? await indexCabal(env, name, version) : null;
+  let bytes = await indexCabal(env, name, version);
   if (bytes && bytes.length > MAX_CABAL) throw new HttpError(413, 'The file exceeds the size limit.');
   if (!bytes) {
     const response = await fetch(sourceUrl, {
@@ -241,31 +241,36 @@ async function renderPage(request, env, url, ctx) {
 function indexFile(request, body, contentType, cacheControl) {
   const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
   return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': contentType,
-    'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl, 'Content-Length': String(bytes.length) } });
+    'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl, 'Content-Length': String(bytes.length), 'X-Aihc-Source': 'd1' } });
 }
 // The route uses the D1 copy of the Hackage index for version lists and Cabal files when the copy is recent.
 // It uses Hackage for source archives, for an old copy, and for a package or version that the copy does not contain.
 // The paths after /hackage are the same as on Hackage.
+// The X-Aihc-Source header tells which source supplied the response: d1 or hackage.
 async function proxyHackage(request, url, env) {
   if (request.method !== 'GET' && request.method !== 'HEAD') throw new HttpError(405, 'This method is not available.');
   const versions = VERSIONS_PATH.exec(url.pathname);
   const match = versions ? null : PROXY_PATH.exec(url.pathname);
   if (!versions && !match) throw new HttpError(404, 'This file is not available.');
+  // With D1 read replication, a session lets the lookup use a replica near the Cloudflare location.
+  // A replica can be behind the primary. The age check in each lookup then makes the route use Hackage.
+  // Without read replication, the session uses the primary.
+  const index = { DB: env.DB.withSession('first-unconstrained') };
   if (versions) {
     const name = versions[1];
     if (!name.split('-').every(part => /[A-Za-z]/.test(part))) throw new HttpError(404, 'This file is not available.');
-    const listed = await indexReady(env) ? await indexVersions(env, name) : {};
-    if (Object.keys(listed).length) return indexFile(request, JSON.stringify(listed), 'application/json', 'public, max-age=600');
+    const listed = await indexVersions(index, name);
+    if (Object.keys(listed).length) return indexFile(request, versionListJson(listed), 'application/json', 'public, max-age=600');
   } else if (url.pathname.endsWith('.cabal')) {
     const split = match[1].lastIndexOf('-');
     const name = match[1].slice(0, split); const version = match[1].slice(split + 1);
     const revision = match[2];
     if (revision !== undefined) {
-      const bytes = await indexReady(env) ? await indexCabalRevision(env, name, version, Number(revision)) : null;
+      const bytes = await indexCabalRevision(index, name, version, Number(revision));
       // A numbered revision does not change.
       if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=31536000, immutable');
     } else {
-      const bytes = url.pathname.endsWith(`/${name}.cabal`) && await indexReady(env) ? await indexCabal(env, name, version) : null;
+      const bytes = url.pathname.endsWith(`/${name}.cabal`) ? await indexCabal(index, name, version) : null;
       if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=3600');
     }
   }
@@ -273,7 +278,12 @@ async function proxyHackage(request, url, env) {
     method: request.method, redirect: 'manual', signal: AbortSignal.timeout(30000),
     headers: { 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)', Accept: versions ? 'application/json' : '*/*' },
   });
-  if (response.status === 404) throw new HttpError(404, 'Hackage does not have this file.');
+  if (response.status === 404) {
+    await response.body?.cancel();
+    const missing = json({ error: 'Hackage does not have this file.' }, 404);
+    missing.headers.set('X-Aihc-Source', 'hackage');
+    return missing;
+  }
   if (!response.ok) { await response.body?.cancel(); throw new HttpError(502, 'Hackage did not return the file.'); }
   if (Number(response.headers.get('content-length')) > MAX_PROXY) {
     await response.body?.cancel();
@@ -285,22 +295,63 @@ async function proxyHackage(request, url, env) {
     if (length > MAX_PROXY) controller.error(new Error('The file exceeds the size limit.')); else controller.enqueue(chunk);
   } });
   const headers = { 'Content-Type': versions ? 'application/json' : url.pathname.endsWith('.cabal') ? 'text/plain; charset=utf-8' : 'application/gzip',
-    'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' };
+    'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600', 'X-Aihc-Source': 'hackage' };
   const size = response.headers.get('content-length');
   if (size) headers['Content-Length'] = size;
   return new Response(request.method === 'HEAD' ? null : response.body?.pipeThrough(limit), { headers });
 }
 
+// The lifetime in seconds of a /hackage response in the edge cache, or 0 if the edge cache does not keep the response.
+// The lifetimes are the same for both sources. The site uses the D1 copy only when the copy is recent.
+const YEAR = 31536000;
+function cacheLifetime(url, status) {
+  // A missing item can appear on Hackage, so the cache keeps a 404 response for a short time.
+  if (status === 404) return 600;
+  if (status !== 200) return 0;
+  if (VERSIONS_PATH.test(url.pathname)) return 600;
+  const match = PROXY_PATH.exec(url.pathname);
+  if (!match || !url.pathname.endsWith('.cabal')) return 0;
+  // A numbered revision does not change.
+  return match[2] !== undefined ? YEAR : 3600;
+}
+const cacheControl = lifetime => (lifetime === YEAR ? `public, max-age=${YEAR}, immutable` : `public, max-age=${lifetime}`);
+// The Cache API keeps version lists, Cabal files, and 404 responses in the Cloudflare location of the request.
+// A Cache-Control header alone does not put a Worker response in the cache.
+async function cachedHackage(request, url, env, ctx) {
+  const cache = request.method === 'GET' ? caches.default : null;
+  const key = new Request(`${url.origin}${url.pathname}`);
+  if (cache) {
+    const hit = await cache.match(key);
+    if (hit) {
+      const response = new Response(hit.body, hit);
+      response.headers.set('X-Aihc-Source', 'cache');
+      // The cache can change Cache-Control to the browser cache lifetime of the zone. Send the lifetime of the route.
+      response.headers.set('Cache-Control', cacheControl(cacheLifetime(url, response.status)));
+      return response;
+    }
+  }
+  let response;
+  try { response = await proxyHackage(request, url, env); } catch (error) {
+    if (error instanceof HttpError) return json({ error: error.message }, error.status);
+    console.error(JSON.stringify({ event: 'proxy-error', message: error.message }));
+    return json({ error: 'The request failed. Please try again.' }, 502);
+  }
+  const lifetime = cacheLifetime(url, response.status);
+  if (lifetime) {
+    response.headers.set('Cache-Control', cacheControl(lifetime));
+    if (cache) {
+      ctx.waitUntil(cache.put(key, response.clone()).catch(error => {
+        console.error(JSON.stringify({ event: 'cache-error', message: error.message }));
+      }));
+    }
+  }
+  return response;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith('/hackage/')) {
-      try { return await proxyHackage(request, url, env); } catch (error) {
-        if (error instanceof HttpError) return json({ error: error.message }, error.status);
-        console.error(JSON.stringify({ event: 'proxy-error', message: error.message }));
-        return json({ error: 'The request failed. Please try again.' }, 502);
-      }
-    }
+    if (url.pathname.startsWith('/hackage/')) return cachedHackage(request, url, env, ctx);
     if (!url.pathname.startsWith('/api/')) {
       try {
         if (url.pathname === '/' || url.pathname === '/search' || url.pathname === '/build' || url.pathname.startsWith('/docs/') || url.pathname.startsWith('/package/')

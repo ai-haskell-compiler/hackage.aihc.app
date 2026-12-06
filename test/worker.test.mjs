@@ -95,13 +95,15 @@ test('Imports and the Cabal proxy use a recent copy of the Hackage index.', asyn
     // An old copy is not used.
     await db.prepare('UPDATE hackage_index_state SET synced_at=1').run();
     outboundUrls.length = 0;
-    assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/indexed.cabal')).status, 404);
-    assert.deepEqual(outboundUrls, ['https://hackage.haskell.org/package/indexed-3.0.0/indexed.cabal']);
+    // The edge cache keeps a 404 response, so this check uses a path that the test does not request again.
+    assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/revision/0.cabal')).status, 404);
+    assert.deepEqual(outboundUrls, ['https://hackage.haskell.org/package/indexed-3.0.0/revision/0.cabal']);
     await db.prepare('UPDATE hackage_index_state SET synced_at=?').bind(Math.floor(Date.now() / 1000)).run();
     outboundUrls.length = 0;
     const proxied = await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/indexed.cabal');
     assert.equal(proxied.status, 200);
     assert.equal(await proxied.text(), indexed);
+    assert.equal(proxied.headers.get('x-aihc-source'), 'd1');
     // Version lists and numbered revisions come from the copy, with the same paths as on Hackage.
     const list = await mf.dispatchFetch('http://localhost/hackage/package/indexed.json');
     assert.equal(list.status, 200);
@@ -127,8 +129,26 @@ test('Imports and the Cabal proxy use a recent copy of the Hackage index.', asyn
     assert.equal(upstream.status, 200);
     assert.equal(upstream.headers.get('content-type'), 'application/json');
     assert.deepEqual(await upstream.json(), { '1.0': 'normal' });
+    assert.equal(upstream.headers.get('x-aihc-source'), 'hackage');
     assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/2.cabal')).status, 404);
     assert.deepEqual(outboundUrls, ['https://hackage.haskell.org/package/upstream.json', 'https://hackage.haskell.org/package/indexed-2.0.0/revision/2.cabal']);
+    // The edge cache supplies a repeated GET request with the same body and status.
+    outboundUrls.length = 0;
+    const cachedRevision = await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/1.cabal');
+    assert.equal(cachedRevision.headers.get('x-aihc-source'), 'cache');
+    assert.equal(cachedRevision.headers.get('cache-control'), 'public, max-age=31536000, immutable');
+    assert.equal(await cachedRevision.text(), revised);
+    const cachedList = await mf.dispatchFetch('http://localhost/hackage/package/upstream.json');
+    assert.equal(cachedList.headers.get('x-aihc-source'), 'cache');
+    assert.equal(cachedList.headers.get('cache-control'), 'public, max-age=600');
+    assert.deepEqual(await cachedList.json(), { '1.0': 'normal' });
+    const cachedMissing = await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/2.cabal');
+    assert.equal(cachedMissing.status, 404);
+    assert.equal(cachedMissing.headers.get('x-aihc-source'), 'cache');
+    assert.deepEqual(await cachedMissing.json(), { error: 'Hackage does not have this file.' });
+    assert.deepEqual(outboundUrls, []);
+    // A HEAD request does not use the edge cache.
+    assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/upstream.json', { method: 'HEAD' })).headers.get('x-aihc-source'), 'hackage');
     outboundUrls.length = 0;
     const imported = await request('/api/import', { name: 'indexed', version: '3.0.0' });
     assert.equal(imported.status, 201, JSON.stringify(imported.data));
