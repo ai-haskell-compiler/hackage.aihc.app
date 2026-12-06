@@ -252,21 +252,25 @@ async function proxyHackage(request, url, env) {
   const versions = VERSIONS_PATH.exec(url.pathname);
   const match = versions ? null : PROXY_PATH.exec(url.pathname);
   if (!versions && !match) throw new HttpError(404, 'This file is not available.');
+  // With D1 read replication, a session lets the lookup use a replica near the Cloudflare location.
+  // A replica can be behind the primary. The age check in each lookup then makes the route use Hackage.
+  // Without read replication, the session uses the primary.
+  const index = { DB: env.DB.withSession('first-unconstrained') };
   if (versions) {
     const name = versions[1];
     if (!name.split('-').every(part => /[A-Za-z]/.test(part))) throw new HttpError(404, 'This file is not available.');
-    const listed = await indexVersions(env, name);
+    const listed = await indexVersions(index, name);
     if (Object.keys(listed).length) return indexFile(request, versionListJson(listed), 'application/json', 'public, max-age=600');
   } else if (url.pathname.endsWith('.cabal')) {
     const split = match[1].lastIndexOf('-');
     const name = match[1].slice(0, split); const version = match[1].slice(split + 1);
     const revision = match[2];
     if (revision !== undefined) {
-      const bytes = await indexCabalRevision(env, name, version, Number(revision));
+      const bytes = await indexCabalRevision(index, name, version, Number(revision));
       // A numbered revision does not change.
       if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=31536000, immutable');
     } else {
-      const bytes = url.pathname.endsWith(`/${name}.cabal`) ? await indexCabal(env, name, version) : null;
+      const bytes = url.pathname.endsWith(`/${name}.cabal`) ? await indexCabal(index, name, version) : null;
       if (bytes) return indexFile(request, bytes, 'text/plain; charset=utf-8', 'public, max-age=3600');
     }
   }
