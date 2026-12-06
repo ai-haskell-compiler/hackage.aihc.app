@@ -8,6 +8,8 @@ export const CHUNK_SIZE = 4 * 1024 * 1024;
 // The site uses the copy only when a sync read the complete index during this period.
 export const MAX_AGE = 3 * 3600;
 const LEASE = 15 * 60;
+// The statuses value for a package that Hackage removed. The site does not use the copy for such a package.
+export const GONE = 'gone';
 const BLOCK = 512;
 const BATCH = 100;
 const USER_AGENT = 'aihc-hackage/0.1 (https://hackage.aihc.app)';
@@ -190,15 +192,17 @@ function blob(value) {
   throw new Error('The saved Cabal file has an unknown type.');
 }
 
+// A package that Hackage removed is not in the copy. Hackage returns 410 for its files.
+const PRESENT = `NOT EXISTS (SELECT 1 FROM hackage_preferred WHERE name=?1 AND statuses='${GONE}')`;
 // Return the latest revision of a Cabal file, or null if the index does not contain the version.
 export async function indexCabal(env, name, version) {
-  const row = await env.DB.prepare('SELECT cabal FROM hackage_cabal WHERE name=? AND version=? ORDER BY revision DESC LIMIT 1').bind(name, version).first();
+  const row = await env.DB.prepare(`SELECT cabal FROM hackage_cabal WHERE name=?1 AND version=?2 AND ${PRESENT} ORDER BY revision DESC LIMIT 1`).bind(name, version).first();
   return row ? blob(row.cabal) : null;
 }
 
 // Return one revision of a Cabal file, or null if the index does not contain it.
 export async function indexCabalRevision(env, name, version, revision) {
-  const row = await env.DB.prepare('SELECT cabal FROM hackage_cabal WHERE name=? AND version=? AND revision=?').bind(name, version, revision).first();
+  const row = await env.DB.prepare(`SELECT cabal FROM hackage_cabal WHERE name=?1 AND version=?2 AND revision=?3 AND ${PRESENT}`).bind(name, version, revision).first();
   return row ? blob(row.cabal) : null;
 }
 
@@ -214,14 +218,17 @@ export async function syncStatuses(env, { fetcher = fetch, limit = 50 } = {}) {
       headers: { Accept: 'application/json', 'User-Agent': USER_AGENT } });
     let statuses = {};
     if (response.status === 404) await response.body?.cancel();
+    // Hackage returns 410 for a package that its administrators removed. The index keeps the entries of the package.
+    else if (response.status === 410) { await response.body?.cancel(); statuses = GONE; }
     else if (!response.ok) { await response.body?.cancel(); throw new Error(`Hackage returned status ${response.status} for the versions of ${name}.`); }
     else statuses = JSON.parse(text(await limitedBytes(response, 1024 * 1024)));
-    if (!statuses || typeof statuses !== 'object' || Array.isArray(statuses)
-      || Object.entries(statuses).some(([version, status]) => !VERSION.test(version) || !STATUSES.includes(status))) {
+    if (statuses !== GONE && (!statuses || typeof statuses !== 'object' || Array.isArray(statuses)
+      || Object.entries(statuses).some(([version, status]) => !VERSION.test(version) || !STATUSES.includes(status)))) {
       throw new Error(`Hackage returned an invalid version list for ${name}.`);
     }
     // The offset check keeps a newer entry from the index without statuses.
-    statements.push(env.DB.prepare('UPDATE hackage_preferred SET statuses=? WHERE name=? AND index_offset=?').bind(JSON.stringify(statuses), name, offset));
+    statements.push(env.DB.prepare('UPDATE hackage_preferred SET statuses=? WHERE name=? AND index_offset=?')
+      .bind(statuses === GONE ? GONE : JSON.stringify(statuses), name, offset));
   }
   if (statements.length) await env.DB.batch(statements);
   return { updated: statements.length, done: pending.results.length < limit };
@@ -236,6 +243,7 @@ export async function indexVersions(env, name) {
     env.DB.prepare('SELECT DISTINCT version FROM hackage_cabal WHERE name=?').bind(name),
     env.DB.prepare('SELECT ranges, statuses FROM hackage_preferred WHERE name=?').bind(name),
   ]);
+  if (preferred.results[0]?.statuses === GONE) return {};
   const ranges = preferred.results[0]?.ranges ?? '';
   const saved = preferred.results[0]?.statuses ? JSON.parse(preferred.results[0].statuses) : null;
   let test = versionRange(ranges);

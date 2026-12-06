@@ -22,6 +22,7 @@ function hackage() {
     server.requests.push({ path, range: init.headers?.Range });
     if (path === '/snapshot.json') return Response.json({ signed: { meta: { '<repo>/01-index.tar': { length: server.index.length } } } });
     const versions = /^\/package\/([^/]+)\.json$/.exec(path);
+    if (versions && server.statuses[versions[1]] === 'gone') return new Response('Gone', { status: 410 });
     if (versions) return server.statuses[versions[1]] ? Response.json(server.statuses[versions[1]]) : new Response(null, { status: 404 });
     if (path !== '/01-index.tar') return new Response(null, { status: 404 });
     const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(init.headers.Range).map(Number);
@@ -125,8 +126,17 @@ test('The sync copies the Hackage index in chunks and reads only new entries lat
     server.statuses.foo = { '1.0': 'invalid' };
     await DB.prepare("UPDATE hackage_preferred SET statuses=NULL WHERE name='foo'").run();
     await assert.rejects(syncStatuses(env, { fetcher: server.fetch }), /invalid version list/);
+    // Hackage returns 410 for a removed package. The sync continues, and the site does not use the copy for the package.
+    server.statuses.foo = 'gone';
+    await DB.prepare("UPDATE hackage_preferred SET statuses=NULL WHERE name='foo'").run();
+    assert.deepEqual(await syncStatuses(env, { fetcher: server.fetch }), { updated: 1, done: true });
+    assert.deepEqual(await indexVersions(env, 'foo'), {});
+    assert.equal(await indexCabal(env, 'foo', '1.0'), null);
+    assert.equal(await indexCabalRevision(env, 'foo', '1.0', 0), null);
     server.statuses.foo = { '1.0': 'normal', '2.0': 'deprecated' };
+    await DB.prepare("UPDATE hackage_preferred SET statuses=NULL WHERE name='foo'").run();
     await syncStatuses(env, { fetcher: server.fetch });
+    assert.match(decode(await indexCabal(env, 'foo', '1.0')), /x-revision: 1/);
 
     // New uploads replace the end blocks. The next sync requests only the new bytes.
     const offset = first.at(-1).offset;
