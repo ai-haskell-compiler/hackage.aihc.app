@@ -102,6 +102,7 @@ test('Imports and the Cabal proxy use a recent copy of the Hackage index.', asyn
     const proxied = await mf.dispatchFetch('http://localhost/hackage/package/indexed-3.0.0/indexed.cabal');
     assert.equal(proxied.status, 200);
     assert.equal(await proxied.text(), indexed);
+    assert.equal(proxied.headers.get('x-aihc-source'), 'd1');
     // Version lists and numbered revisions come from the copy, with the same paths as on Hackage.
     const list = await mf.dispatchFetch('http://localhost/hackage/package/indexed.json');
     assert.equal(list.status, 200);
@@ -127,6 +128,7 @@ test('Imports and the Cabal proxy use a recent copy of the Hackage index.', asyn
     assert.equal(upstream.status, 200);
     assert.equal(upstream.headers.get('content-type'), 'application/json');
     assert.deepEqual(await upstream.json(), { '1.0': 'normal' });
+    assert.equal(upstream.headers.get('x-aihc-source'), 'hackage');
     assert.equal((await mf.dispatchFetch('http://localhost/hackage/package/indexed-2.0.0/revision/2.cabal')).status, 404);
     assert.deepEqual(outboundUrls, ['https://hackage.haskell.org/package/upstream.json', 'https://hackage.haskell.org/package/indexed-2.0.0/revision/2.cabal']);
     outboundUrls.length = 0;

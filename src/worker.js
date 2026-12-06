@@ -241,11 +241,12 @@ async function renderPage(request, env, url, ctx) {
 function indexFile(request, body, contentType, cacheControl) {
   const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
   return new Response(request.method === 'HEAD' ? null : bytes, { headers: { 'Content-Type': contentType,
-    'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl, 'Content-Length': String(bytes.length) } });
+    'X-Content-Type-Options': 'nosniff', 'Cache-Control': cacheControl, 'Content-Length': String(bytes.length), 'X-Aihc-Source': 'd1' } });
 }
 // The route uses the D1 copy of the Hackage index for version lists and Cabal files when the copy is recent.
 // It uses Hackage for source archives, for an old copy, and for a package or version that the copy does not contain.
 // The paths after /hackage are the same as on Hackage.
+// The X-Aihc-Source header tells which source supplied the response: d1 or hackage.
 async function proxyHackage(request, url, env) {
   if (request.method !== 'GET' && request.method !== 'HEAD') throw new HttpError(405, 'This method is not available.');
   const versions = VERSIONS_PATH.exec(url.pathname);
@@ -273,7 +274,12 @@ async function proxyHackage(request, url, env) {
     method: request.method, redirect: 'manual', signal: AbortSignal.timeout(30000),
     headers: { 'User-Agent': 'aihc-hackage/0.1 (https://hackage.aihc.app)', Accept: versions ? 'application/json' : '*/*' },
   });
-  if (response.status === 404) throw new HttpError(404, 'Hackage does not have this file.');
+  if (response.status === 404) {
+    await response.body?.cancel();
+    const missing = json({ error: 'Hackage does not have this file.' }, 404);
+    missing.headers.set('X-Aihc-Source', 'hackage');
+    return missing;
+  }
   if (!response.ok) { await response.body?.cancel(); throw new HttpError(502, 'Hackage did not return the file.'); }
   if (Number(response.headers.get('content-length')) > MAX_PROXY) {
     await response.body?.cancel();
@@ -285,7 +291,7 @@ async function proxyHackage(request, url, env) {
     if (length > MAX_PROXY) controller.error(new Error('The file exceeds the size limit.')); else controller.enqueue(chunk);
   } });
   const headers = { 'Content-Type': versions ? 'application/json' : url.pathname.endsWith('.cabal') ? 'text/plain; charset=utf-8' : 'application/gzip',
-    'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600' };
+    'X-Content-Type-Options': 'nosniff', 'Cache-Control': 'public, max-age=3600', 'X-Aihc-Source': 'hackage' };
   const size = response.headers.get('content-length');
   if (size) headers['Content-Length'] = size;
   return new Response(request.method === 'HEAD' ? null : response.body?.pipeThrough(limit), { headers });
