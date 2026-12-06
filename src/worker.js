@@ -297,16 +297,54 @@ async function proxyHackage(request, url, env) {
   return new Response(request.method === 'HEAD' ? null : response.body?.pipeThrough(limit), { headers });
 }
 
+// The lifetime in seconds of a /hackage response in the edge cache, or 0 if the edge cache does not keep the response.
+// The lifetimes are the same for both sources. The site uses the D1 copy only when the copy is recent.
+const YEAR = 31536000;
+function cacheLifetime(url, status) {
+  // A missing item can appear on Hackage, so the cache keeps a 404 response for a short time.
+  if (status === 404) return 600;
+  if (status !== 200) return 0;
+  if (VERSIONS_PATH.test(url.pathname)) return 600;
+  const match = PROXY_PATH.exec(url.pathname);
+  if (!match || !url.pathname.endsWith('.cabal')) return 0;
+  // A numbered revision does not change.
+  return match[2] !== undefined ? YEAR : 3600;
+}
+// The Cache API keeps version lists, Cabal files, and 404 responses in the Cloudflare location of the request.
+// A Cache-Control header alone does not put a Worker response in the cache.
+async function cachedHackage(request, url, env, ctx) {
+  const cache = request.method === 'GET' ? caches.default : null;
+  const key = new Request(`${url.origin}${url.pathname}`);
+  if (cache) {
+    const hit = await cache.match(key);
+    if (hit) {
+      const response = new Response(hit.body, hit);
+      response.headers.set('X-Aihc-Source', 'cache');
+      return response;
+    }
+  }
+  let response;
+  try { response = await proxyHackage(request, url, env); } catch (error) {
+    if (error instanceof HttpError) return json({ error: error.message }, error.status);
+    console.error(JSON.stringify({ event: 'proxy-error', message: error.message }));
+    return json({ error: 'The request failed. Please try again.' }, 502);
+  }
+  const lifetime = cacheLifetime(url, response.status);
+  if (lifetime) {
+    response.headers.set('Cache-Control', lifetime === YEAR ? `public, max-age=${YEAR}, immutable` : `public, max-age=${lifetime}`);
+    if (cache) {
+      ctx.waitUntil(cache.put(key, response.clone()).catch(error => {
+        console.error(JSON.stringify({ event: 'cache-error', message: error.message }));
+      }));
+    }
+  }
+  return response;
+}
+
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.pathname.startsWith('/hackage/')) {
-      try { return await proxyHackage(request, url, env); } catch (error) {
-        if (error instanceof HttpError) return json({ error: error.message }, error.status);
-        console.error(JSON.stringify({ event: 'proxy-error', message: error.message }));
-        return json({ error: 'The request failed. Please try again.' }, 502);
-      }
-    }
+    if (url.pathname.startsWith('/hackage/')) return cachedHackage(request, url, env, ctx);
     if (!url.pathname.startsWith('/api/')) {
       try {
         if (url.pathname === '/' || url.pathname === '/search' || url.pathname === '/build' || url.pathname.startsWith('/docs/') || url.pathname.startsWith('/package/')
