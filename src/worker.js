@@ -310,6 +310,7 @@ function cacheLifetime(url, status) {
   // A numbered revision does not change.
   return match[2] !== undefined ? YEAR : 3600;
 }
+const cacheControl = lifetime => (lifetime === YEAR ? `public, max-age=${YEAR}, immutable` : `public, max-age=${lifetime}`);
 // The Cache API keeps version lists, Cabal files, and 404 responses in the Cloudflare location of the request.
 // A Cache-Control header alone does not put a Worker response in the cache.
 async function cachedHackage(request, url, env, ctx) {
@@ -320,6 +321,8 @@ async function cachedHackage(request, url, env, ctx) {
     if (hit) {
       const response = new Response(hit.body, hit);
       response.headers.set('X-Aihc-Source', 'cache');
+      // The cache can change Cache-Control to the browser cache lifetime of the zone. Send the lifetime of the route.
+      response.headers.set('Cache-Control', cacheControl(cacheLifetime(url, response.status)));
       return response;
     }
   }
@@ -331,7 +334,7 @@ async function cachedHackage(request, url, env, ctx) {
   }
   const lifetime = cacheLifetime(url, response.status);
   if (lifetime) {
-    response.headers.set('Cache-Control', lifetime === YEAR ? `public, max-age=${YEAR}, immutable` : `public, max-age=${lifetime}`);
+    response.headers.set('Cache-Control', cacheControl(lifetime));
     if (cache) {
       ctx.waitUntil(cache.put(key, response.clone()).catch(error => {
         console.error(JSON.stringify({ event: 'cache-error', message: error.message }));
